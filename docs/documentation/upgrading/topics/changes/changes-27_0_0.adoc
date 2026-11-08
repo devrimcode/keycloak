@@ -4,6 +4,11 @@
 Breaking changes are identified as those that might require changes for existing users to their configurations or applications.
 In minor or patch releases, {project_name} will only introduce breaking changes to fix bugs.
 
+=== PAR metadata omitted when PAR is disabled
+
+When the `par` feature is disabled, OpenID Connect discovery now omits `pushed_authorization_request_endpoint` from both the top-level metadata and `mtls_endpoint_aliases`, and omits `require_pushed_authorization_requests`.
+Clients must tolerate these absent properties. Enable the `par` feature if clients require PAR.
+
 === Validation of client URI fields
 // https://github.com/keycloak/keycloak/issues/54046
 
@@ -21,6 +26,26 @@ General validation also preserves the legacy web origin literals `${authAdminUrl
 Trusted Hosts resolves relative logo URLs against the {project_name} frontend URL and checks that host against its allowlist. The client's root URL does not determine where the browser loads a logo.
 The pattern executor continues to match literal configured values, including markers and relative URLs, and respects an explicit field selection. Sector identifier URLs in pairwise protocol mappers remain subject to their separate validation.
 
+=== OIDC identity providers accept a single issuer
+// https://github.com/keycloak/keycloak/issues/54458
+
+Identity providers based on the OpenID Connect provider configuration no longer accept comma-separated lists in the `Issuer` setting.
+This includes the generic OpenID Connect and Keycloak OpenID Connect providers, social providers using that configuration, and custom provider subclasses.
+This affects broker login and legacy external-to-internal token exchange.
+Each identity provider must trust a single issuer, because federated user links identify users by provider alias and subject, without recording the issuer.
+Previously, matching subject identifiers from different trusted issuers could resolve to the same local user.
+
+During a database upgrade, registered providers whose configurations require a single issuer are discovered through their factories.
+Those with issuer lists retain the first nonempty issuer, with surrounding whitespace removed, and are disabled.
+The same migration runs when importing realm JSON exported by a version before 27.0.0, including exports with no version specified.
+A warning identifies each affected provider and its original issuer list.
+New configurations and imports exported by 27.0.0 or later reject issuer lists.
+
+Before enabling a migrated provider, verify the selected issuer and review its existing federated user links.
+The original issuer cannot be recovered from those links, so {project_name} cannot automatically assign them to separate providers.
+Configure a separate provider alias for every additional issuer and establish links to the intended local users after verifying account ownership.
+Update applications that select a provider alias, including callers of legacy external-to-internal token exchange, and grant the appropriate exchange permissions to the new providers.
+
 === Authorization endpoint JSON errors
 // https://github.com/keycloak/keycloak/issues/54134
 
@@ -28,6 +53,16 @@ When an OpenID Connect authorization request with `Accept: application/json` is 
 For example, an unknown client returns `{"error":"invalid_client","error_description":"Client not found."}`.
 Applications should use `error` rather than matching translated messages. HTTP status codes and HTML error pages retain their existing behavior, and errors sent to a validated redirect URI continue to use that redirect.
 Other JSON error pages, including direct-grant authenticator errors, are unchanged.
+
+=== Identity brokering API V1 token retrieval requires the client to be allowed for the identity provider
+// https://github.com/keycloak/keycloak/issues/53059
+
+The V1 identity brokering token endpoint (`+GET /realms/{realm}/broker/{provider_alias}/token+`) previously only required the user to have the `broker.read-token` role, which allowed a user linked to one identity provider to retrieve stored tokens from any other identity provider in the realm.
+
+The endpoint now additionally requires the client for which the bearer token was issued to be allowed to retrieve external tokens from the requested identity provider, which is the same authorization model as used by the V2 endpoint.
+Existing V1 clients without this configuration receive an HTTP 403 response when retrieving a stored token. To continue using the V1 endpoint, enable *Allow retrieve external tokens* in the client's *Capability config* and add the identity provider to *Allowed Identity Providers for External Tokens*.
+
+While V1 is enabled, these settings are also shown in the Admin Console for public clients. V2 hides them for public clients because it only supports confidential clients.
 
 === Realm-level default client scopes require `manage-realm`
 // https://github.com/keycloak/keycloak/issues/50588
@@ -202,11 +237,38 @@ Updates that change other settings, or that use a `${vault.<key>}` expression as
 Custom identity providers whose secret is sent to a destination derived from provider-specific configuration can take part in this check by overriding `IdentityProviderModel#canReuseMaskedClientSecret` in the model returned by `IdentityProviderFactory#createConfig()`.
 Providers extending `OAuth2IdentityProviderConfig` can instead override `getClientSecretDestinationConfigKeys()` and `isClientSecretDestinationChanged()`.
 
+=== Login v1 theme removed
+// https://github.com/keycloak/keycloak/issues/43241
+
+The legacy Login v1 theme (`keycloak`) and the `login:v1` feature have been removed.
+PatternFly 3 and PatternFly 4 vendor resources that only served that theme are also removed.
+
+Realms and clients that still had the login theme set to `keycloak` are migrated to `keycloak.v2` on upgrade.
+Custom themes that extended `keycloak` for the login type must be updated to extend `keycloak.v2` or `base` instead.
+The `--features=login:v1` and `--features-disabled=login:v1` options are no longer valid.
+The `login` feature itself can no longer be disabled; `{project_name}` always provides the `keycloak.v2` login theme.
+
 === CIBA requires client authentication (CVE-2026-109082)
 // https://github.com/keycloak/keycloak/issues/53937
 
 The Client Initiated Backchannel Authentication (CIBA) grant is now rejected for public clients, as required by the https://openid.net/specs/openid-client-initiated-backchannel-authentication-core-1_0.html#rfc.section.7.1[CIBA specification], which mandates client authentication on both the backchannel authentication endpoint and the token endpoint.
 Previously, a public client with the CIBA grant enabled could complete the flow without authenticating and obtain tokens for the approving user.
+
+=== SCIM listings respect per-resource view permissions (CVE-2026-116470)
+// https://github.com/keycloak/keycloak/issues/54340
+
+Listing and searching resources through the SCIM API now returns only the resources the caller is allowed to view.
+Previously, the `query-users` and `query-groups` roles were checked when entering `GET /realms/\{realm}/scim/v2/Users`, `GET /realms/\{realm}/scim/v2/Groups`, and their `.search` counterparts, but the resources those endpoints matched were returned in full without a per-resource view check.
+A service account holding only `query-users` could therefore read every user in the realm, including email addresses, names, and custom attributes, which the Admin REST API would not have disclosed to it.
+
+The query roles now behave as they do in the Admin REST API: they grant access to the listing and search endpoints, not read access to the resources those endpoints match.
+After upgrading, a client holding only `query-users` or `query-groups` receives an empty `Resources` array.
+Grant `view-users` in addition, or configure a fine-grained `view` permission on the users and groups the client is allowed to see.
+When fine-grained admin permissions v2 are enabled for the realm, listings were already narrowed to the permitted resources and are unaffected.
+
+With fine-grained admin permissions v2, the listing and the count are restricted by the same authorization filter in the database query, so `totalResults` stays exact.
+With the deprecated fine-grained admin permissions v1, a caller can be allowed to view some resources but not others, so `totalResults` counts the resources matching the query, before the per-resource view check is applied, and should be treated as an upper bound; a page can also be shorter than the requested `count`, or even empty, while later pages still contain resources the caller is allowed to see, so neither a short page nor an empty page means that no further resources exist, and clients should keep incrementing `startIndex` by `count` until `startIndex` exceeds `totalResults`.
+Without any fine-grained admin permissions, the per-resource view check evaluates the same way for every resource of a given type, so access is all-or-nothing: a client holding only a query role and no realm-wide view role gets a `totalResults` of `0`, consistently across every page, rather than the unfiltered database count.
 
 === Service account user endpoint removed from Admin REST API
 // https://github.com/keycloak/keycloak/issues/54047
@@ -230,6 +292,52 @@ String saUserId = clientResource.toRepresentation().getServiceAccountUserId();
 The `getServiceAccountUser()` method has also been removed from the Java and JavaScript admin client libraries.
 If you need the full user representation for the service account, use the user ID from the client representation to fetch it via the Users API.
 
+=== Kerberos password authentication accepts only allowed realms
+// https://github.com/keycloak/keycloak/issues/54271
+
+Username and password authentication through the Kerberos and LDAP user storage providers now accepts only the configured Kerberos realm and the realms listed in the new Allowed Kerberos realms option of the provider.
+A login with any other realm fails as for an unknown user.
+If users from a realm with a cross-realm trust log in with a username and password, add that realm to Allowed Kerberos realms after the upgrade.
+For the LDAP provider the realm comes from the Kerberos principal attribute of the user, so list every realm found there, for example the child domains of an Active Directory forest.
+SPNEGO authentication is not affected.
+
+=== Session note mappers no longer expose internal credentials or user models
+
+When a user authenticates through an external identity provider, {project_name} stores the tokens issued by that provider as notes on the user session.
+The supported way to retrieve them is the broker token endpoint; its authorization requirements depend on the enabled Identity Brokering API version.
+Previously, the *User Session Note* mapper copied any session note into a token claim without checking what the note held.
+An administrator who only held the `manage` permission on a single client could therefore configure a mapper for `FEDERATED_ACCESS_TOKEN` and receive the upstream token of every user who logged in to that client, bypassing the broker token endpoint's authorization checks entirely.
+The same applied to the SAML *User Session Note* mapper, which copied the note into a SAML attribute.
+
+Both mappers now refuse to read the session notes that hold identity provider tokens: `FEDERATED_ACCESS_TOKEN`, `FEDERATED_REFRESH_TOKEN`, `FEDERATED_TOKEN_EXPIRATION`, and `FEDERATED_ID_TOKEN`, together with the per-provider forms such as `FEDERATED_ACCESS_TOKEN:my-idp`.
+They also refuse to read `keycloak.userModel`, which holds the serialized user model when the experimental transient-users feature is used.
+This internal representation includes user attributes, role and group identifiers, and consent data, and must not be copied wholesale to application tokens.
+The documented Kerberos GSS credential delegation mapper and ordinary application session notes remain supported.
+
+Creating or updating a client with such a mapper is rejected with a `400 Bad Request`, and so is importing a realm that contains one.
+A mapper that already exists, because it was configured before upgrading, is retained but no longer produces a claim or an attribute, and {project_name} logs a warning naming the mapper and the client.
+
+Existing deployments continue to start because the mappers are read from the database rather than imported, but a client with such a mapper cannot be updated until the mapper is removed.
+If you provision realms from an exported JSON file, remove the mapper from the file before importing it again.
+
+After upgrading, if any of your applications read an identity provider token from a token claim or a SAML attribute, change them to call the broker token endpoint; its authorization requirements depend on the enabled Identity Brokering API version.
+For more details, see the link:{adminguide_link}#retrieving-external-idp-tokens[Retrieving external IDP tokens] section of the {adminguide_name}.
+
+=== Protocol mappers are validated when a client or a client scope is written as a whole
+
+Previously, a protocol mapper was validated only when it was written through the mapper endpoints of the Admin REST API.
+A mapper sent as part of a client or a client scope, such as during client registration, partial import, or realm import, was stored without being validated, so a mapper rejected by one path was accepted by another.
+
+Starting with this release, every protocol mapper of a client is validated whenever the client is created or updated as a whole, using the same rules as the mapper endpoints. Client scope creation and realm import also validate their protocol mappers.
+A mapper with an invalid configuration is now rejected with a `400 Bad Request`, where it was previously stored and silently ignored, or failed later at runtime.
+
+The validation covers all the mappers of the client, not only the one being changed.
+A client that carries a mapper stored before the upgrade whose configuration is no longer valid cannot be updated at all, even for an unrelated field, until that mapper is corrected or removed.
+Updating an existing client scope does not revalidate its stored mappers.
+
+Existing deployments continue to start, because mappers that are read from the database at startup are not validated.
+If you provision realms from an exported JSON file, import the file once after upgrading to find out whether it contains a mapper that is now rejected.
+
 // ------------------------ Notable changes ------------------------ //
 == Notable changes
 
@@ -249,6 +357,38 @@ Assertions without the condition are not affected.
 The new *OneTimeUse maximum age* setting of the SAML identity provider defaults to 1 hour (3,600 seconds).
 Assertions with a `OneTimeUse` condition that are older than this are rejected.
 Increase the setting if users need more time to complete a login with such an assertion.
+
+=== `secure-redirect-uris-enforcer` now always validates post-logout redirect URIs
+// https://github.com/keycloak/keycloak/issues/50982
+
+The `secure-redirect-uris-enforcer` client policy executor previously skipped post-logout redirect URI validation when both standard flow and implicit flow were disabled on a client.
+This allowed a delegated client manager to retain an HTTP (insecure) post-logout redirect URI by temporarily disabling both flows, then re-enabling them via a partial update that omitted the `post.logout.redirect.uris` attribute.
+
+Post-logout redirect URIs are now always validated on every CREATE and UPDATE event, regardless of whether redirect-based flows are enabled.
+
+Additionally, a partial update that omits the `post.logout.redirect.uris` attribute now causes the executor to re-validate the URIs already stored in the model, rather than silently accepting the update.
+
+*Impact on existing clients*
+
+The following clients may be rejected by CREATE or UPDATE operations after upgrading:
+
+* Clients with both standard flow and implicit flow disabled that have redirect URIs
+  that violate the executor's configured rules and either no explicit
+  `post.logout.redirect.uris` attribute or the `{plus}` placeholder.
+  The absent or `{plus}` attribute inherits the client's redirect URIs, which are
+  now validated as post-logout redirect URIs.
+
+* Clients that have an explicit `post.logout.redirect.uris` value stored in their
+  attributes that violates the executor's configured rules — whether set before
+  the policy was active or retained through the partial-update bypass this fix
+  addresses. Any partial admin update to such a client, including routine changes
+  like renaming, now triggers revalidation of the stored post-logout URIs.
+
+Before upgrading, audit clients matched by the `secure-redirect-uris-enforcer`
+policy against all of its configured URI rules. To disable post-logout redirects
+on an affected client, set `post.logout.redirect.uris` to `-`; otherwise, update
+its post-logout redirect URIs to satisfy those rules. Setting `-` also works
+after upgrading, so an affected client can still be remediated.
 
 === Scope mapping listings filter roles by visibility
 // https://github.com/keycloak/keycloak/issues/53480
@@ -331,6 +471,17 @@ An active login in a flow without the condition now always reaches at least leve
 A rejected interactive login ends on an error page.
 A rejected passive login returns the error `unmet_authentication_requirements` or `login_required` to an OpenID Connect client and the `NoAuthnContext` status to a SAML client.
 For the level that each flow reaches, see link:{adminguide_link}#_step-up-flow[Creating a browser login flow with step-up mechanism] in the {adminguide_name}.
+
+=== Reset credentials flow forces re-authentication by default
+// https://github.com/keycloak/keycloak/issues/12759
+
+The reset credentials flow (*forgot password* feature) now forces all users to log in again after a successful credential reset.
+Previously, the `force-login` (*Force login after reset*) option of the `reset-credential-email` (*Send Reset Email*) authenticator defaulted to `only-federated`, which forced re-authentication only for federated users and kept users stored in {project_name}'s internal database logged in when the same authentication session (same browser) was used.
+The default value of this option is now `true`, so the authenticator terminates the authentication session and requires a new login after the reset, regardless of where the user is stored.
+This change follows the secure-by-default policy.
+
+To restore the previous behavior, click the *Send Reset Email* settings icon in the reset credentials flow, define an *Alias*, and set *Force login after reset* to `false` to keep the user logged in when the same browser is used, or to `only-federated` to force re-authentication only for federated users.
+For more information, see link:{adminguide_link}#enabling-forgot-password[Enable forgot password].
 
 // ------------------------ Deprecated features ------------------------ //
 == Deprecated features
